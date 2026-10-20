@@ -8,7 +8,7 @@
 #include "web_server.h"
 
 // ==========================================
-// CONFIGURAÇÕES E PINOS (Gabriel)
+// CONFIGURAÇÕES E PINOS 
 // ==========================================
 const char* ssid = "GABRIEL";
 const char* password = "Biel_32150757";
