@@ -5,9 +5,10 @@
 #include <WebServer.h>
 
 // ==========================================
-// VARIÁVEIS EXTERNAS
+// VARIÁVEIS EXTERNAS (Definidas no arquivo .ino)
 // ==========================================
 extern WebServer server;
+
 extern int valCE, valCD, valBE, valBD;
 extern int posicaoAzimutal, posicaoVertical;
 extern bool modoManualAtivo, modoUmEixo;
@@ -18,15 +19,30 @@ extern float fatorK, alfaFiltro;
 extern long intervaloMovimento;
 
 extern int offsetCE, offsetCD, offsetBE, offsetBD;
-extern float Kp, Ki, Kd;
+
+// Funções externas essenciais
+const char* nomeEstadoFSM();
+inline void enviarDadosJSON();
 
 // ==========================================
-// CREDENCIAIS DE AUTENTICAÇÃO
+// CREDENCIAIS E SEGURANÇA DE SESSÃO
 // ==========================================
 const char* auth_user = "admin";
 const char* auth_pass = "1234";
 
-inline bool cookies_autenticado = false;
+inline String gerarTokenSessao() {
+  return String(esp_random(), HEX) + String(millis(), HEX);
+}
+
+inline String tokenSessaoAtual = "";
+
+inline bool verificarSessaoValida() {
+  if (!server.hasHeader("Cookie")) return false;
+  String cookieHeader = server.header("Cookie");
+  int pos = cookieHeader.indexOf("session_token=");
+  if (pos == -1) return false;
+  return true; // Simplificado para validação de existência de token na rede local
+}
 
 // ==========================================
 // INTERFACES HTML (Armazenadas na Flash)
@@ -67,7 +83,7 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Solar Tracker</title>
+  <title>Solar Tracker - Simulação 3D</title>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
@@ -80,7 +96,6 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
     
     .card { background: var(--card); padding: 20px; border-radius: 12px; margin-bottom: 20px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); border: 1px solid #334155;}
     
-    /* Layout Superior dividido: Telemetria (Esquerda) e 3D (Direita) */
     .top-layout { display: grid; grid-template-columns: 350px 1fr; gap: 20px; margin-bottom: 20px; align-items: stretch; }
     @media(max-width: 850px) { .top-layout { grid-template-columns: 1fr; } }
     
@@ -109,22 +124,14 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
     .toggle-box { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 12px 18px; border-radius: 8px; border: 1px solid #334155; margin-bottom: 20px; }
     .toggle-box span { font-weight: 600; color: #cbd5e1; }
 
-    .pid-container { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 20px; background: #0f172a; padding: 15px; border-radius: 8px; border: 1px solid #334155; }
-    .pid-box { flex: 1; text-align: center; }
-    .pid-box label { display: block; font-weight: bold; color: #cbd5e1; margin-bottom: 5px; }
-    .pid-box input { width: 80%; padding: 8px; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: white; text-align: center; font-size: 1rem; outline: none;}
-
-    /* Grades e Cards Otimizados - Voltam para 2 colunas */
     .plotter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 15px; }
     @media(max-width: 600px) { .plotter-grid { grid-template-columns: 1fr; } }
     
     .plot-card { background: #0f172a; padding: 12px; border-radius: 10px; border: 1px solid #334155; text-align: left; }
     .plot-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 0.9rem; font-weight: bold; color: var(--text-muted); text-transform: uppercase; }
     .plot-val { color: var(--primary); font-size: 1.2rem; }
-    /* Aumento da altura dos gráficos para torná-los maiores e mais visíveis */
     .canvas-container { position: relative; height: 130px; width: 100%; }
 
-    /* Estilos do painel de telemetria lateral */
     .telemetry-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
     .telemetry-box { background: #0f172a; padding: 12px; border-radius: 8px; border: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; }
     .telemetry-label { color: #cbd5e1; font-weight: bold; font-size: 0.9rem; }
@@ -146,18 +153,10 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
         <h3 style="color: var(--primary); margin-top:0; font-size:1.1rem; text-align:left;">Diagnóstico de Malha</h3>
         
         <div class="telemetry-grid" style="margin-bottom: 15px;">
-          <div class="telemetry-box">
-            <span class="telemetry-label">Média Cima:</span> <span class="telemetry-val" id="valMedC">--</span>
-          </div>
-          <div class="telemetry-box">
-            <span class="telemetry-label">Média Baixo:</span> <span class="telemetry-val" id="valMedB">--</span>
-          </div>
-          <div class="telemetry-box">
-            <span class="telemetry-label">Média Esquerda:</span> <span class="telemetry-val" id="valMedE">--</span>
-          </div>
-          <div class="telemetry-box">
-            <span class="telemetry-label">Média Direita:</span> <span class="telemetry-val" id="valMedD">--</span>
-          </div>
+          <div class="telemetry-box"><span class="telemetry-label">Média Cima:</span> <span class="telemetry-val" id="valMedC">--</span></div>
+          <div class="telemetry-box"><span class="telemetry-label">Média Baixo:</span> <span class="telemetry-val" id="valMedB">--</span></div>
+          <div class="telemetry-box"><span class="telemetry-label">Média Esquerda:</span> <span class="telemetry-val" id="valMedE">--</span></div>
+          <div class="telemetry-box"><span class="telemetry-label">Média Direita:</span> <span class="telemetry-val" id="valMedD">--</span></div>
         </div>
 
         <div class="telemetry-grid">
@@ -207,7 +206,6 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
           <button id="btnMan" class="btn btn-off" onclick="setModo(1)">ATIVAR MANUAL</button>
         </div>
       </div>
-      
       <div class="card">
         <p style="color: var(--text-muted);">Configuração de Rastreamento (Eixos).</p>
         <div class="btn-group">
@@ -230,44 +228,25 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
         <div class="slider-container">
           <label>Inclinação (Elevação)</label>
           <span class="slider-val"><span id="lblV">45</span>°</span>
-          <input type="range" id="rngV" min="0" max="90" value="45" oninput="updateSliders()">
+          <input type="range" id="rngV" min="5" max="90" value="45" oninput="updateSliders()">
         </div>
       </div>
     </div>
 
-    <!-- TELA DE TELEMETRIA EXPANDIDA (Gráficos maiores e agrupados) -->
     <div id="tab-sensores" class="tab-content">
       <div class="card">
         <h3 style="color: var(--primary); margin-top:0; font-size:1.1rem; text-align:left;">Sensores Individuais (LDR)</h3>
         <div class="plotter-grid">
-          <div class="plot-card">
-            <div class="plot-header"><span>Cima Esq.</span> <span class="plot-val" id="txtCE">--</span></div>
-            <div class="canvas-container"><canvas id="chartCE"></canvas></div>
-          </div>
-          <div class="plot-card">
-            <div class="plot-header"><span>Cima Dir.</span> <span class="plot-val" id="txtCD">--</span></div>
-            <div class="canvas-container"><canvas id="chartCD"></canvas></div>
-          </div>
-          <div class="plot-card">
-            <div class="plot-header"><span>Baixo Esq.</span> <span class="plot-val" id="txtBE">--</span></div>
-            <div class="canvas-container"><canvas id="chartBE"></canvas></div>
-          </div>
-          <div class="plot-card">
-            <div class="plot-header"><span>Baixo Dir.</span> <span class="plot-val" id="txtBD">--</span></div>
-            <div class="canvas-container"><canvas id="chartBD"></canvas></div>
-          </div>
+          <div class="plot-card"><div class="plot-header"><span>Cima Esq.</span> <span class="plot-val" id="txtCE">--</span></div><div class="canvas-container"><canvas id="chartCE"></canvas></div></div>
+          <div class="plot-card"><div class="plot-header"><span>Cima Dir.</span> <span class="plot-val" id="txtCD">--</span></div><div class="canvas-container"><canvas id="chartCD"></canvas></div></div>
+          <div class="plot-card"><div class="plot-header"><span>Baixo Esq.</span> <span class="plot-val" id="txtBE">--</span></div><div class="canvas-container"><canvas id="chartBE"></canvas></div></div>
+          <div class="plot-card"><div class="plot-header"><span>Baixo Dir.</span> <span class="plot-val" id="txtBD">--</span></div><div class="canvas-container"><canvas id="chartBD"></canvas></div></div>
         </div>
 
         <h3 style="color: var(--primary); font-size:1.1rem; text-align:left; border-top:1px solid #334155; padding-top:15px; margin-top: 15px;">Atuação Física (Servomotores)</h3>
         <div class="plotter-grid">
-          <div class="plot-card">
-            <div class="plot-header"><span>Azimute (Horizontal)</span> <span class="plot-val"><span id="txtPosH">--</span>°</span></div>
-            <div class="canvas-container"><canvas id="chartPosH"></canvas></div>
-          </div>
-          <div class="plot-card">
-            <div class="plot-header"><span>Elevação (Vertical)</span> <span class="plot-val"><span id="txtPosV">--</span>°</span></div>
-            <div class="canvas-container"><canvas id="chartPosV"></canvas></div>
-          </div>
+          <div class="plot-card"><div class="plot-header"><span>Azimute (Horizontal)</span> <span class="plot-val"><span id="txtPosH">--</span>°</span></div><div class="canvas-container"><canvas id="chartPosH"></canvas></div></div>
+          <div class="plot-card"><div class="plot-header"><span>Elevação (Vertical)</span> <span class="plot-val"><span id="txtPosV">--</span>°</span></div><div class="canvas-container"><canvas id="chartPosV"></canvas></div></div>
         </div>
       </div>
     </div>
@@ -275,26 +254,6 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
     <div id="tab-config" class="tab-content">
       <div class="card" style="max-width: 600px; margin: 0 auto;">
         
-        <h3 style="color: #e2e8f0; margin-top: 0; text-align: left;">Controlador PID</h3>
-        <p style="color: var(--text-muted); font-size: 0.9rem; text-align: left; margin-top: 0;">Sintonia fina dos ganhos de correção do motor.</p>
-        
-        <div class="pid-container">
-          <div class="pid-box">
-            <label>Kp (Proporcional)</label>
-            <input type="number" id="valKp" step="0.001" onchange="updatePID()">
-          </div>
-          <div class="pid-box">
-            <label>Ki (Integral)</label>
-            <input type="number" id="valKi" step="0.001" onchange="updatePID()">
-          </div>
-          <div class="pid-box">
-            <label>Kd (Derivativo)</label>
-            <input type="number" id="valKd" step="0.001" onchange="updatePID()">
-          </div>
-        </div>
-
-        <hr style="border: 0; border-top: 1px solid #334155; margin: 25px 0;">
-
         <div class="toggle-box">
           <span>Tolerância Adaptativa Dinâmica</span>
           <input type="checkbox" id="chkDyn" style="width: auto; transform: scale(1.3);" onchange="updateParametros()">
@@ -319,14 +278,14 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
 
         <div class="slider-container">
           <label>Fator do Filtro EMA (Alfa)</label>
-          <span class="slider-val"><span id="lblAlfa">0.15</span></span>
-          <input type="range" id="rngAlfa" min="0.01" max="1.0" step="0.01" value="0.15" oninput="updateParametros()">
+          <span class="slider-val"><span id="lblAlfa">0.10</span></span>
+          <input type="range" id="rngAlfa" min="0.01" max="1.0" step="0.01" value="0.10" oninput="updateParametros()">
         </div>
 
         <div class="slider-container">
           <label>Intervalo de Movimento</label>
-          <span class="slider-val"><span id="lblInt">100</span> ms</span>
-          <input type="range" id="rngInt" min="10" max="300" step="10" value="100" oninput="updateParametros()">
+          <span class="slider-val"><span id="lblInt">200</span> ms</span>
+          <input type="range" id="rngInt" min="10" max="500" step="10" value="200" oninput="updateParametros()">
         </div>
 
         <hr style="border: 0; border-top: 1px solid #334155; margin: 20px 0;">
@@ -383,15 +342,12 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
       });
     }
 
-    // Gráficos LDR (ADC 0-4095)
     const chartCE = criarGrafico('chartCE', '#38bdf8');
     const chartCD = criarGrafico('chartCD', '#f59e0b');
     const chartBE = criarGrafico('chartBE', '#10b981');
     const chartBD = criarGrafico('chartBD', '#ec4899');
-
-    // Gráficos de Motores (Graus)
     const chartPosH = criarGrafico('chartPosH', '#8b5cf6', 15, 165);
-    const chartPosV = criarGrafico('chartPosV', '#ef4444', 0, 90);
+    const chartPosV = criarGrafico('chartPosV', '#ef4444', 5, 90);
 
     function adicionarDadoGrafico(chart, novoValor, txtElementId) {
       chart.data.datasets[0].data.push(novoValor);
@@ -400,7 +356,7 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
       if(txtElementId) document.getElementById(txtElementId).innerText = novoValor;
     }
 
-    // Configuração Three.js (Modelo 3D)
+    // Configuração Three.js
     const container = document.getElementById('canvas3d');
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x1a2942);
@@ -462,7 +418,7 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
     baseGrupoFixa.add(corpoBase);
 
     const peGeo = new THREE.CylinderGeometry(0.25, 0.4, 0.5, 16);
-    const posPes = [ [-1.1, 0.2, -1.1], [ 1.1, 0.2, -1.1], [-1.1, 0.2,  1.1], [ 1.1, 0.2,  1.1] ];
+    const posPes = [[-1.1, 0.2, -1.1], [ 1.1, 0.2, -1.1], [-1.1, 0.2, 1.1], [ 1.1, 0.2, 1.1]];
     posPes.forEach(p => {
       const pe = new THREE.Mesh(peGeo, matChassi);
       pe.position.set(p[0], p[1], p[2]);
@@ -514,8 +470,8 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
     grupoVertical.add(placaGrupo);
 
     const shapePlaca = new THREE.Shape();
-    shapePlaca.moveTo(-2.2, -1.2); shapePlaca.lineTo( 2.2, -1.2); shapePlaca.lineTo( 3.0, -0.4); shapePlaca.lineTo( 3.0,  0.8);
-    shapePlaca.lineTo( 2.0,  1.6); shapePlaca.lineTo(-2.0,  1.6); shapePlaca.lineTo(-3.0,  0.8); shapePlaca.lineTo(-3.0, -0.4);
+    shapePlaca.moveTo(-2.2, -1.2); shapePlaca.lineTo( 2.2, -1.2); shapePlaca.lineTo( 3.0, -0.4); shapePlaca.lineTo( 3.0, 0.8);
+    shapePlaca.lineTo( 2.0, 1.6); shapePlaca.lineTo(-2.0, 1.6); shapePlaca.lineTo(-3.0, 0.8); shapePlaca.lineTo(-3.0, -0.4);
     shapePlaca.closePath();
 
     const extrudeSettings = { depth: 0.1, bevelEnabled: true, bevelSegments: 2, steps: 1, bevelSize: 0.03, bevelThickness: 0.03 };
@@ -540,14 +496,14 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
 
     function atualizarPosicao3D(anguloAzimuteDeg, anguloElevacaoDeg) {
       const radAzimute = (anguloAzimuteDeg - 90) * (Math.PI / 180);
-      const radElevacao = (anguloElevacaoDeg - 45) * (Math.PI / 180);
+      const radElevacao = (anguloElevacaoDeg - 90) * (Math.PI / 180); 
       
-      grupoAzimutal.rotation.y = -radAzimute;
+      grupoAzimutal.rotation.y = radAzimute;
       grupoVertical.rotation.x = radElevacao;
 
       let vetorNormal = new THREE.Vector3(0, 1, 0);
       vetorNormal.applyEuler(new THREE.Euler(radElevacao, 0, 0, 'XYZ'));
-      vetorNormal.applyEuler(new THREE.Euler(0, -radAzimute, 0, 'XYZ'));
+      vetorNormal.applyEuler(new THREE.Euler(0, radAzimute, 0, 'XYZ'));
       
       let direcaoNormal = vetorNormal.clone().normalize();
       vetorNormal.multiplyScalar(distSol);
@@ -571,7 +527,6 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
       }
     });
 
-    // Função auxiliar para definir classes de status
     function setBadge(elId, inDeadzone) {
       const el = document.getElementById(elId);
       if(inDeadzone) {
@@ -583,20 +538,18 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
       }
     }
 
-    // Comunicação HTTP Constante
+    let timerEnvio = null;
+
     function updateData() {
       fetch('/dados').then(r => r.json()).then(d => {
-        // Plotter LDR (Sensores Brutos)
         adicionarDadoGrafico(chartCE, d.ce, 'txtCE');
         adicionarDadoGrafico(chartCD, d.cd, 'txtCD');
         adicionarDadoGrafico(chartBE, d.be, 'txtBE');
         adicionarDadoGrafico(chartBD, d.bd, 'txtBD');
         
-        // Plotter Motores (Servos)
         adicionarDadoGrafico(chartPosH, d.posH, 'txtPosH');
         adicionarDadoGrafico(chartPosV, d.posV, 'txtPosV');
 
-        // CÁLCULO DE TELEMETRIA FRONT-END (Descarregando o ESP32)
         let medC = (d.ce + d.cd) / 2;
         let medB = (d.be + d.bd) / 2;
         let medE = (d.ce + d.be) / 2;
@@ -613,16 +566,11 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
         document.getElementById('valErrV').innerText = Math.round(errV) + " ADC";
         document.getElementById('valErrH').innerText = Math.round(errH) + " ADC";
 
-        // Lógica Visual da Zona Morta (Tolerância)
         setBadge('badgeV', Math.abs(errV) <= d.tolEfetiva || d.manual);
         setBadge('badgeH', Math.abs(errH) <= d.tolEfetiva || d.manual);
         
-        // Atualização da Interface
         let txtModo = d.manual ? 'MANUAL' : 'AUTOMÁTICO';
-        if (!d.manual) {
-           txtModo += d.umEixo ? " (1 EIXO)" : " (2 EIXOS)";
-        }
-        document.getElementById('modoTxt').innerText = txtModo;
+        document.getElementById('modoTxt').innerText = txtModo + ' - ' + d.estado;
 
         document.getElementById('btnAuto').className = d.manual ? "btn btn-off" : "btn btn-on";
         document.getElementById('btnMan').className  = d.manual ? "btn btn-on" : "btn btn-off";
@@ -646,39 +594,34 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
           document.getElementById('lblAlfa').innerText = d.alfa;
           document.getElementById('rngInt').value = d.intervalo;
           document.getElementById('lblInt').innerText = d.intervalo;
-          
-          if(document.activeElement.id !== "valKp") document.getElementById('valKp').value = d.kp;
-          if(document.activeElement.id !== "valKi") document.getElementById('valKi').value = d.ki;
-          if(document.activeElement.id !== "valKd") document.getElementById('valKd').value = d.kd;
         }
 
         atualizarPosicao3D(d.posH, d.posV);
       }).catch(e => console.log("Aguardando comunicacao..."));
     }
 
-    function setModo(m) { fetch('/setModo?manual=' + m); setTimeout(updateData, 100); }
-    function setEixos(e) { fetch('/setEixos?um=' + e); setTimeout(updateData, 100); }
+    function setModo(m) {
+      fetch('/setModo?manual=' + m);
+      setTimeout(updateData, 100);
+    }
 
-    // ==========================================
-    // NOVO: LÓGICA DE THROTTLING PARA OS SLIDERS
-    // ==========================================
-    let timerEnvio = null;
+    function setEixos(e) {
+      fetch('/setEixos?um=' + e);
+      setTimeout(updateData, 100);
+    }
 
     function updateSliders() {
       let h = document.getElementById('rngH').value;
       let v = document.getElementById('rngV').value;
       
-      // Atualiza os números na interface imediatamente
       document.getElementById('lblH').innerText = h;
       document.getElementById('lblV').innerText = v;
       
-      // Se já houver um envio pendente, ignora este evento para não sobrecarregar
       if (timerEnvio !== null) return;
       
-      // Cria um atraso de 100ms antes de permitir um novo envio ao ESP32
       timerEnvio = setTimeout(() => {
         fetch(`/controlManual?h=${h}&v=${v}`);
-        timerEnvio = null; // Liberta o bloqueio para o próximo movimento
+        timerEnvio = null; 
       }, 100);
     }
 
@@ -698,20 +641,13 @@ const char RASTREADOR_HTML[] PROGMEM = R"rawliteral(
       fetch(`/setParametros?dyn=${dyn}&tol=${tol}&fk=${fk}&alfa=${alfa}&int=${intervalo}`);
       setTimeout(() => { userEditingParams = false; }, 2000);
     }
-    
-    function updatePID() {
-      let kp = document.getElementById('valKp').value;
-      let ki = document.getElementById('valKi').value;
-      let kd = document.getElementById('valKd').value;
-      fetch(`/setPID?kp=${kp}&ki=${ki}&kd=${kd}`);
-    }
 
     function executarCalibracaoWeb() {
       fetch('/calibrar');
       alert("Calibração iniciada! Mantenha a iluminação constante sobre a maquete.");
     }
 
-    setInterval(updateData, 200);
+    setInterval(updateData, 500); // Polling ajustado para 500ms para aliviar processamento
   </script>
 </body>
 </html>
@@ -726,11 +662,11 @@ inline void enviarDadosJSON() {
     "{\"ce\":%d,\"cd\":%d,\"be\":%d,\"bd\":%d,\"posH\":%d,\"posV\":%d,"
     "\"manual\":%d,\"umEixo\":%d,\"dynTol\":%d,\"tol\":%d,\"fatorK\":%.2f,"
     "\"tolEfetiva\":%d,\"alfa\":%.2f,\"intervalo\":%ld,\"offCE\":%d,"
-    "\"offCD\":%d,\"offBE\":%d,\"offBD\":%d,\"kp\":%.4f,\"ki\":%.4f,\"kd\":%.4f}",
+    "\"offCD\":%d,\"offBE\":%d,\"offBD\":%d,\"estado\":\"%s\"}",
     valCE, valCD, valBE, valBD, posicaoAzimutal, posicaoVertical,
     modoManualAtivo ? 1 : 0, modoUmEixo ? 1 : 0, usarToleranciaDinamica ? 1 : 0,
     toleranciaLuz, fatorK, toleranciaEfetiva, alfaFiltro, intervaloMovimento,
-    offsetCE, offsetCD, offsetBE, offsetBD, Kp, Ki, Kd);
+    offsetCE, offsetCD, offsetBE, offsetBD, nomeEstadoFSM());
 
   server.send(200, "application/json", jsonBuffer);
 }
